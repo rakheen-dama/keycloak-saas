@@ -1,0 +1,35 @@
+# =============================================================================
+# Docker build context exclusions
+# =============================================================================
+# Build context is the repository root. Exclude files that are not needed
+# inside the Keycloak image to keep the build context small and fast.
+
+# Version control
+.git
+.github
+
+# Theme build artifacts and dependencies (only the built JAR is needed)
+theme/node_modules
+theme/.vite
+theme/dist
+
+# Documentation and scripts (not needed in the image)
+docs/
+scripts/
+*.md
+!README.md
+
+# Docker-related files (not needed inside the image)
+docker/docker-compose.yml
+docker/.dockerignore
+
+# Editor and IDE files
+.idea
+.vscode
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db

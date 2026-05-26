@@ -1,0 +1,199 @@
+name: Rollback
+
+# Rollback intentionally bypasses GitHub environment protection rules (approval
+# gates and wait timers) for speed during incidents. The manual "rollback"
+# confirmation input provides the safety gate instead.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      revision:
+        description: "Task definition revision number to rollback to (leave empty for previous revision)"
+        required: false
+      confirm:
+        description: 'Type "rollback" to confirm'
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Validate confirmation
+  # ---------------------------------------------------------------------------
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check confirmation input
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          if [ "$CONFIRM" != "rollback" ]; then
+            echo "::error::Confirmation failed. You must type 'rollback' to proceed."
+            exit 1
+          fi
+          echo "Confirmation accepted."
+
+  # ---------------------------------------------------------------------------
+  # Rollback keycloak service
+  # ---------------------------------------------------------------------------
+  rollback:
+    name: Rollback Keycloak
+    needs: validate
+    runs-on: ubuntu-latest
+    env:
+      CLUSTER: ${{ inputs.environment == 'production' && vars.ECS_CLUSTER_PRODUCTION || vars.ECS_CLUSTER_STAGING }}
+      SERVICE: ${{ inputs.environment == 'production' && vars.ECS_SERVICE_PRODUCTION || vars.ECS_SERVICE_STAGING }}
+      FAMILY: ${{ inputs.environment == 'production' && vars.ECS_SERVICE_PRODUCTION || vars.ECS_SERVICE_STAGING }}
+      CONTAINER: keycloak
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: GitHubActions-RollbackKeycloak
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Get current task definition
+        id: current
+        run: |
+          CURRENT_ARN=$(aws ecs describe-services \
+            --cluster "$CLUSTER" \
+            --services "$SERVICE" \
+            --query 'services[0].taskDefinition' \
+            --output text)
+
+          echo "current-arn=${CURRENT_ARN}" >> "$GITHUB_OUTPUT"
+
+          CURRENT_REV=$(echo "$CURRENT_ARN" | grep -o '[0-9]*$')
+          echo "current-revision=${CURRENT_REV}" >> "$GITHUB_OUTPUT"
+          echo "Current task definition: ${CURRENT_ARN} (revision ${CURRENT_REV})"
+
+      - name: Determine target revision
+        id: target
+        env:
+          CURRENT_REV: ${{ steps.current.outputs.current-revision }}
+          INPUT_REVISION: ${{ inputs.revision }}
+        run: |
+          if [ -n "$INPUT_REVISION" ]; then
+            TARGET_REV="$INPUT_REVISION"
+            echo "Using explicitly provided revision: ${TARGET_REV}"
+          else
+            TARGET_REV=$((CURRENT_REV - 1))
+            echo "No revision provided, using previous: ${TARGET_REV}"
+          fi
+
+          if [ "$TARGET_REV" -lt 1 ]; then
+            echo "::error::Invalid target revision ${TARGET_REV}."
+            exit 1
+          fi
+
+          TARGET_ARN=$(aws ecs describe-task-definition \
+            --task-definition "${FAMILY}:${TARGET_REV}" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text 2>/dev/null || echo "")
+
+          if [ -z "$TARGET_ARN" ] || [ "$TARGET_ARN" = "None" ]; then
+            echo "::error::Target revision ${FAMILY}:${TARGET_REV} not found. It may have been deregistered."
+            exit 1
+          fi
+
+          echo "target-arn=${TARGET_ARN}" >> "$GITHUB_OUTPUT"
+          echo "Rolling back to: ${TARGET_ARN}"
+
+          # Show image diff
+          echo "--- Current image ---"
+          aws ecs describe-task-definition \
+            --task-definition "${FAMILY}:${CURRENT_REV}" \
+            --query "taskDefinition.containerDefinitions[?name=='${CONTAINER}'].image | [0]" \
+            --output text 2>/dev/null || echo "Unable to retrieve"
+
+          echo "--- Rollback image ---"
+          aws ecs describe-task-definition \
+            --task-definition "${FAMILY}:${TARGET_REV}" \
+            --query "taskDefinition.containerDefinitions[?name=='${CONTAINER}'].image | [0]" \
+            --output text 2>/dev/null || echo "Unable to retrieve"
+
+      - name: Update service to target revision
+        env:
+          TARGET_ARN: ${{ steps.target.outputs.target-arn }}
+        run: |
+          aws ecs update-service \
+            --cluster "$CLUSTER" \
+            --service "$SERVICE" \
+            --task-definition "$TARGET_ARN" \
+            --output text \
+            --query 'service.serviceName'
+
+          echo "Updated service '${SERVICE}' to use: ${TARGET_ARN}"
+
+      - name: Wait for service stability
+        run: |
+          echo "Waiting for service '${SERVICE}' to stabilize (up to 10 minutes)..."
+          if ! aws ecs wait services-stable \
+            --cluster "$CLUSTER" \
+            --services "$SERVICE"; then
+            echo "::error::Service '${SERVICE}' failed to stabilize after rollback. Recent events:"
+            aws ecs describe-services \
+              --cluster "$CLUSTER" \
+              --services "$SERVICE" \
+              --query 'services[0].events[0:5]' \
+              --output json
+            exit 1
+          fi
+          echo "Service '${SERVICE}' is stable after rollback."
+
+  # ---------------------------------------------------------------------------
+  # Smoke test after rollback
+  # ---------------------------------------------------------------------------
+  smoke-test:
+    name: Smoke Test
+    needs: rollback
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve URL
+        id: url
+        env:
+          ENV: ${{ inputs.environment }}
+          STAGING_DOMAIN: ${{ vars.STAGING_AUTH_DOMAIN }}
+          PROD_DOMAIN: ${{ vars.PRODUCTION_AUTH_DOMAIN }}
+        run: |
+          if [ "$ENV" = "production" ]; then
+            echo "auth_url=https://${PROD_DOMAIN}/health/ready" >> "$GITHUB_OUTPUT"
+          else
+            echo "auth_url=https://${STAGING_DOMAIN}/health/ready" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check Keycloak health
+        env:
+          URL: ${{ steps.url.outputs.auth_url }}
+        run: |
+          echo "Checking Keycloak at ${URL} ..."
+          curl -sf --retry 5 --retry-delay 15 --max-time 30 "$URL" > /dev/null
+          echo "Keycloak is healthy."
+
+      - name: Post smoke test results to summary
+        if: always()
+        env:
+          URL: ${{ steps.url.outputs.auth_url }}
+          ENV: ${{ inputs.environment }}
+        run: |
+          echo "## Rollback Smoke Test Results (${ENV})" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Service | URL | Status |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---------|-----|--------|" >> "$GITHUB_STEP_SUMMARY"
+
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$URL" 2>/dev/null || echo "ERR")
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "| Keycloak | ${URL} | :white_check_mark: ${HTTP_CODE} |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| Keycloak | ${URL} | :x: ${HTTP_CODE} |" >> "$GITHUB_STEP_SUMMARY"
+          fi

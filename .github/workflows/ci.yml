@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Build the Keycloakify theme JAR
+  # ---------------------------------------------------------------------------
+  build-theme:
+    name: Build Theme
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: latest
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: theme/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: theme
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Keycloak theme
+        working-directory: theme
+        run: pnpm run build-keycloak-theme
+
+      - name: Verify JAR exists
+        run: |
+          if [ ! -f theme/dist_keycloak/keycloak-theme.jar ]; then
+            echo "::error::Theme JAR not found at theme/dist_keycloak/keycloak-theme.jar"
+            ls -la theme/dist_keycloak/ 2>/dev/null || echo "dist_keycloak directory does not exist"
+            exit 1
+          fi
+          echo "Theme JAR built successfully:"
+          ls -lh theme/dist_keycloak/keycloak-theme.jar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-theme-jar
+          path: theme/dist_keycloak/keycloak-theme.jar
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # Build Docker image and verify it starts correctly
+  # ---------------------------------------------------------------------------
+  build-image:
+    name: Build & Verify Image
+    needs: build-theme
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: keycloak
+          POSTGRES_USER: keycloak
+          POSTGRES_PASSWORD: keycloak
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U keycloak"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: keycloak-theme-jar
+          path: providers
+
+      - name: Verify theme JAR in providers
+        run: ls -lh providers/keycloak-theme.jar
+
+      - name: Build Docker image
+        run: docker build -f docker/Dockerfile -t keycloak-saas:ci .
+
+      - name: Start container
+        run: |
+          docker run -d --name keycloak-ci \
+            --network host \
+            -e KC_DB=postgres \
+            -e KC_DB_URL=jdbc:postgresql://localhost:5432/keycloak \
+            -e KC_DB_USERNAME=keycloak \
+            -e KC_DB_PASSWORD=keycloak \
+            -e KC_HOSTNAME_STRICT=false \
+            -e KC_HTTP_ENABLED=true \
+            -e KEYCLOAK_ADMIN=admin \
+            -e KEYCLOAK_ADMIN_PASSWORD=admin \
+            keycloak-saas:ci \
+            start-dev
+
+      - name: Wait for health check
+        run: |
+          echo "Waiting for Keycloak to become ready..."
+          for i in $(seq 1 30); do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/health/ready 2>/dev/null || echo "000")
+            if [ "$HTTP_CODE" = "200" ]; then
+              echo "Keycloak is healthy (attempt ${i})."
+              exit 0
+            fi
+            echo "Attempt ${i}/30: HTTP ${HTTP_CODE} — waiting 5s..."
+            sleep 5
+          done
+          echo "::error::Keycloak failed to become ready within 150 seconds."
+          docker logs keycloak-ci
+          exit 1
+
+      - name: Cleanup
+        if: always()
+        run: docker rm -f keycloak-ci 2>/dev/null || true

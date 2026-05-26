@@ -1,0 +1,139 @@
+name: Deploy Staging
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy-staging-keycloak
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Build theme JAR and Docker image, push to ECR
+  # ---------------------------------------------------------------------------
+  build-and-push:
+    name: Build & Push
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      image: ${{ steps.image-tag.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: latest
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: theme/pnpm-lock.yaml
+
+      - name: Install theme dependencies
+        working-directory: theme
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Keycloak theme
+        working-directory: theme
+        run: pnpm run build-keycloak-theme
+
+      - name: Copy theme JAR to providers
+        run: cp theme/dist_keycloak/keycloak-theme.jar providers/keycloak-theme.jar
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: GitHubActions-BuildKeycloak
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set image tag
+        id: image-tag
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          ECR_REPO: ${{ vars.ECR_REPO }}
+          SHA: ${{ github.sha }}
+        run: |
+          echo "image=${REGISTRY}/${ECR_REPO}:${SHA}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.ecr-login.outputs.registry }}/${{ vars.ECR_REPO }}:${{ github.sha }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ vars.ECR_REPO }}:staging
+          cache-from: type=gha,scope=keycloak-staging
+          cache-to: type=gha,mode=max,scope=keycloak-staging
+
+  # ---------------------------------------------------------------------------
+  # Deploy to ECS staging cluster
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to ECS
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: GitHubActions-DeployStaging
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Deploy keycloak
+        uses: ./.github/actions/ecs-deploy
+        with:
+          cluster: ${{ vars.ECS_CLUSTER_STAGING }}
+          service: ${{ vars.ECS_SERVICE_STAGING }}
+          task-definition-family: ${{ vars.ECS_SERVICE_STAGING }}
+          container-name: keycloak
+          image: ${{ needs.build-and-push.outputs.image }}
+
+  # ---------------------------------------------------------------------------
+  # Smoke test — verify Keycloak health endpoint responds
+  # ---------------------------------------------------------------------------
+  smoke-test:
+    name: Smoke Test
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Keycloak health
+        env:
+          AUTH_DOMAIN: ${{ vars.STAGING_AUTH_DOMAIN }}
+        run: |
+          echo "Checking Keycloak at https://${AUTH_DOMAIN}/health/ready ..."
+          curl -sf --retry 5 --retry-delay 15 --max-time 30 "https://${AUTH_DOMAIN}/health/ready" > /dev/null
+          echo "Keycloak is healthy."
+
+      - name: Post smoke test results to summary
+        if: always()
+        env:
+          AUTH_DOMAIN: ${{ vars.STAGING_AUTH_DOMAIN }}
+        run: |
+          echo "## Staging Smoke Test Results" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Service | URL | Status |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---------|-----|--------|" >> "$GITHUB_STEP_SUMMARY"
+
+          URL="https://${AUTH_DOMAIN}/health/ready"
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$URL" 2>/dev/null || echo "ERR")
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "| Keycloak | ${URL} | :white_check_mark: ${HTTP_CODE} |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| Keycloak | ${URL} | :x: ${HTTP_CODE} |" >> "$GITHUB_STEP_SUMMARY"
+          fi

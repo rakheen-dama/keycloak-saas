@@ -1,0 +1,130 @@
+name: Deploy Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "deploy-prod" to confirm production deployment'
+        required: true
+
+concurrency:
+  group: deploy-production-keycloak
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Safety check: require explicit confirmation
+  # ---------------------------------------------------------------------------
+  validate:
+    name: Validate confirmation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check confirmation input
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          if [ "$CONFIRM" != "deploy-prod" ]; then
+            echo "::error::Confirmation failed. You must type 'deploy-prod' to proceed."
+            exit 1
+          fi
+          echo "Confirmation accepted."
+
+  # ---------------------------------------------------------------------------
+  # Promote staging image to production by re-tagging (no rebuild)
+  # ---------------------------------------------------------------------------
+  promote-image:
+    name: Promote Image
+    needs: validate
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.promote.outputs.image }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: GitHubActions-PromoteKeycloak
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Pull staging and re-tag for production
+        id: promote
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          ECR_REPO: ${{ vars.ECR_REPO }}
+          SHA: ${{ github.sha }}
+        run: |
+          echo "--- Promoting keycloak ---"
+          docker pull "${REGISTRY}/${ECR_REPO}:staging"
+          docker tag "${REGISTRY}/${ECR_REPO}:staging" "${REGISTRY}/${ECR_REPO}:production"
+          docker tag "${REGISTRY}/${ECR_REPO}:staging" "${REGISTRY}/${ECR_REPO}:${SHA}"
+          docker push "${REGISTRY}/${ECR_REPO}:production"
+          docker push "${REGISTRY}/${ECR_REPO}:${SHA}"
+          echo "image=${REGISTRY}/${ECR_REPO}:${SHA}" >> "$GITHUB_OUTPUT"
+          echo "Keycloak promoted to production and ${SHA}."
+
+  # ---------------------------------------------------------------------------
+  # Deploy to ECS production cluster
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to ECS
+    needs: [validate, promote-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: GitHubActions-DeployProduction
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Deploy keycloak
+        uses: ./.github/actions/ecs-deploy
+        with:
+          cluster: ${{ vars.ECS_CLUSTER_PRODUCTION }}
+          service: ${{ vars.ECS_SERVICE_PRODUCTION }}
+          task-definition-family: ${{ vars.ECS_SERVICE_PRODUCTION }}
+          container-name: keycloak
+          image: ${{ needs.promote-image.outputs.image }}
+
+  # ---------------------------------------------------------------------------
+  # Production smoke test
+  # ---------------------------------------------------------------------------
+  smoke-test:
+    name: Smoke Test
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Keycloak health
+        env:
+          AUTH_DOMAIN: ${{ vars.PRODUCTION_AUTH_DOMAIN }}
+        run: |
+          echo "Checking Keycloak at https://${AUTH_DOMAIN}/health/ready ..."
+          curl -sf --retry 5 --retry-delay 15 --max-time 30 "https://${AUTH_DOMAIN}/health/ready" > /dev/null
+          echo "Keycloak is healthy."
+
+      - name: Post smoke test results to summary
+        if: always()
+        env:
+          AUTH_DOMAIN: ${{ vars.PRODUCTION_AUTH_DOMAIN }}
+        run: |
+          echo "## Production Smoke Test Results" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Service | URL | Status |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---------|-----|--------|" >> "$GITHUB_STEP_SUMMARY"
+
+          URL="https://${AUTH_DOMAIN}/health/ready"
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$URL" 2>/dev/null || echo "ERR")
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "| Keycloak | ${URL} | :white_check_mark: ${HTTP_CODE} |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| Keycloak | ${URL} | :x: ${HTTP_CODE} |" >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -1,0 +1,35 @@
+# Dependencies
+theme/node_modules/
+
+# Build outputs
+theme/dist/
+theme/dist_keycloak/
+theme/.vite/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+docker/postgres_data/
+
+# Terraform (if added later)
+*.tfstate
+*.tfstate.*
+.terraform/
+*.tfvars
+!environments/*.tfvars
+
+# Logs
+*.log
